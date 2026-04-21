@@ -1,0 +1,320 @@
+# %% Importing packages
+import pypsa
+import pandas as pd
+import matplotlib.pyplot as plt
+
+
+# %% Nested functions
+def annuity(n,r):
+    """Calculate the annuity factor for an asset with lifetime n years and
+    discount rate of r"""
+    if r > 0:
+        return r/(1.-1./(1.+r)**n)
+    else:
+        return 1/n
+    
+
+def import_data(dataset):
+    """Import datasets from .csv files"""
+    df = pd.read_csv(dataset,sep=',',index_col='utc_timestamp',skipfooter = 23)
+    df = df.drop(labels = '2018-12-31T23:00:00Z')
+    df.index = pd.to_datetime(df.index)
+    df = df.fillna(method='ffill')
+    df_load = df['GB_UKM_load_actual_entsoe_transparency']
+    df_solar_cap = df['GB_UKM_solar_capacity']
+    df_solar_gen = df['GB_UKM_solar_generation_actual']
+    df_offwind_cap = df['GB_UKM_wind_offshore_capacity']
+    df_offwind_gen = df['GB_UKM_wind_offshore_generation_actual']
+    df_onwind_cap = df['GB_UKM_wind_onshore_capacity']
+    df_onwind_gen = df['GB_UKM_wind_onshore_generation_actual']
+    return df_load, df_solar_cap, df_solar_gen, df_offwind_cap, df_offwind_gen, df_onwind_cap, df_onwind_gen
+
+# %% Assumptions
+
+# Discount rates
+dr = 0.07       # For all technologies except rooftop PV https://arxiv.org/pdf/1906.06936.pdf
+
+# Overnight costs
+c0_onwind = 910000      # [€/MW] https://arxiv.org/pdf/1906.06936.pdf
+c0_offwind = 2506000    # [€/MW] https://arxiv.org/pdf/1906.06936.pdf
+c0_solar = 425000       # [€/MW] https://arxiv.org/pdf/1906.06936.pdf
+c0_hydro = 2000000      # [€/MW] https://arxiv.org/pdf/1906.06936.pdf
+c0_ROR = 3000000        # [€/MW] https://arxiv.org/pdf/1906.06936.pdf
+c0_OCGT = 560000        # [€/MW] https://arxiv.org/pdf/1906.06936.pdf
+c0_CHP = 600000         # [€/MW] https://arxiv.org/pdf/1906.06936.pdf
+c0_GB = 63000           # [€/MW] https://arxiv.org/pdf/1906.06936.pdf assumes centralised gas boilers
+c0_HP = 933000          # [€/MW] https://arxiv.org/pdf/1906.06936.pdf assumes centralised heat pumps
+c0_nuc = 5250000        # [€/MW] https://energy.ec.europa.eu/system/files/2020-10/final_report_levelised_costs_0.pdf for america, not UK. Assumed to be similar enough
+
+# FOM - Fixed Operation and Maintenance
+FOM_onwind = 0.033      # [%/a] https://arxiv.org/pdf/1906.06936.pdf
+FOM_offwind = 0.03      # [%/a] https://arxiv.org/pdf/1906.06936.pdf
+FOM_solar = 0.03        # [%/a] https://arxiv.org/pdf/1906.06936.pdf
+FOM_hydr = 0.01         # [%/a] https://arxiv.org/pdf/1906.06936.pdf
+FOM_ROR = 0.02          # [%/a] https://arxiv.org/pdf/1906.06936.pdf
+FOM_OCGT = 0.033        # [%/a] https://arxiv.org/pdf/1906.06936.pdf
+FOM_CHP = 0.03          # [%/a] https://arxiv.org/pdf/1906.06936.pdf
+FOM_GB = 0.015          # [%/a] https://arxiv.org/pdf/1906.06936.pdf
+FOM_HP = 0.035          # [%/a] https://arxiv.org/pdf/1906.06936.pdf
+FOM_nuc = 117730/c0_nuc # [%/a] https://www.statista.com/statistics/519144/power-plant-operation-and-maintenance-costs-in-the-us-by-technology/
+
+
+# Lifetime
+n_onwind = 30   # [years] https://arxiv.org/pdf/1906.06936.pdf
+n_offwind = 25  # [years] https://arxiv.org/pdf/1906.06936.pdf
+n_solar = 25    # [years] https://arxiv.org/pdf/1906.06936.pdf 
+n_hydr = 80     # [years] https://arxiv.org/pdf/1906.06936.pdf 
+n_ROR = 80      # [years] https://arxiv.org/pdf/1906.06936.pdf 
+n_OCGT = 25     # [years] https://arxiv.org/pdf/1906.06936.pdf 
+n_CHP = 25      # [years] https://arxiv.org/pdf/1906.06936.pdf 
+n_GB = 20       # [years] https://arxiv.org/pdf/1906.06936.pdf 
+n_HP = 20       # [years] https://arxiv.org/pdf/1906.06936.pdf
+n_nuc = 40      # [years] based on the average of british nuclear power plants 
+
+# Fuel costs
+c_gas = 21.6    # [€/MWh] https://arxiv.org/pdf/1906.06936.pdf
+c_nuc = 10      # [€/MWh] https://energy.ec.europa.eu/system/files/2020-10/final_report_levelised_costs_0.pdf
+
+# Efficiencies
+eta_OCGT = 0.39 # https://arxiv.org/pdf/1906.06936.pdf
+eta_CHP = 0.47  # https://arxiv.org/pdf/1906.06936.pdf
+eta_nuc = 0.36  # https://energy.ec.europa.eu/system/files/2020-10/final_report_levelised_costs_0.pdf
+
+# %% Importing data
+df_load, df_solar_cap, df_solar_gen, df_offwind_cap, df_offwind_gen, df_onwind_cap, df_onwind_gen = import_data('time_series_60min_singleindex_filtered2019.csv')
+# https://data.open-power-system-data.org/time_series/
+
+
+# %% Initialise network
+network = pypsa.Network()
+hours_in_2015 = pd.date_range('2019-01-01T00:00Z','2019-12-31T23:00Z', freq='H')
+network.set_snapshots(hours_in_2015)
+
+network.add("Bus","electricity bus")
+
+# Add load to the bus
+network.add("Load",
+            "load", 
+            bus="electricity bus", 
+            p_set=df_load)
+
+# Add carriers to the network
+network.add("Carrier","wind")
+#network.add("Carrier","offwind")
+network.add("Carrier","solar")
+#network.add("Carrier","hydro")
+#network.add("Carrier","ROR")
+network.add("Carrier","gas",co2_emissions = 0.19)
+network.add("Carrier","nuc")
+
+# Add onshore wind generator
+capital_cost_onwind = annuity(n_onwind,dr)*c0_onwind*(1+FOM_onwind)
+CF_onwind = df_onwind_gen/df_onwind_cap
+network.add("Generator",
+            "onwind",
+            bus="electricity bus",
+            p_nom_extendable=True,
+            carrier="wind",
+            capital_cost = capital_cost_onwind,
+            marginal_cost = 0,
+            p_max_pu=CF_onwind)
+
+# Add offshore wind generator
+"""capital_cost_offwind = annuity(n_offwind,dr)*c0_offwind*(1+FOM_offwind)
+CF_offwind = df_offwind_gen/df_offwind_cap
+network.add("Generator",
+            "offwind",
+            bus="electricity bus",
+            p_nom_extendable=True,
+            carrier="wind",
+            capital_cost = capital_cost_offwind,
+            marginal_cost = 0,
+            p_max_pu=CF_offwind)"""
+
+# Add utility scale solar plants
+capital_cost_solar = annuity(n_solar,dr)*c0_solar*(1+FOM_solar)
+CF_solar = df_solar_gen/df_solar_cap
+CF_solar = [x if x<1. else 1. for x in CF_solar]
+network.add("Generator",
+            "solar",
+            bus="electricity bus",
+            p_nom_extendable=True,
+            carrier="solar",
+            capital_cost =  capital_cost_solar,
+            marginal_cost = 0,
+            p_max_pu=CF_solar)
+
+
+
+
+# Add CHP plant
+capital_cost_CHP = annuity(n_CHP,dr)*c0_CHP*(1+FOM_CHP) # in €/MW
+marginal_cost_CHP = c_gas/eta_CHP # in €/MWh_el
+network.add("Generator",
+            "CHP",
+            bus="electricity bus",
+            p_nom_extendable=True,
+            carrier="gas",
+            #p_nom_max=1000,
+            capital_cost = capital_cost_CHP,
+            marginal_cost = marginal_cost_CHP)
+
+# Add nuclear plant
+capital_cost_nuc = annuity(n_nuc,dr)*c0_nuc*(1+FOM_nuc) # in €/MW
+marginal_cost_nuc = c_nuc/eta_nuc # in €/MWh_el
+network.add("Generator",
+            "nuc",
+            bus="electricity bus",
+            p_nom_extendable=True,
+            carrier="nuc",
+            #p_nom_max=1000,
+            capital_cost = capital_cost_nuc,
+            marginal_cost = marginal_cost_nuc)
+
+# %% Solving the problem using Gurobi
+network.lopf(network.snapshots, 
+              pyomo=False,
+              solver_name='gurobi')
+
+# %% Plots
+# Winter plot
+fig1, RES1 = plt.subplots()
+RES1.plot(network.loads_t.p['load'][0:168], color='black', label='Demand')
+RES1.plot(network.generators_t.p['onwind'][0:168], color='blue', label='Onshore wind')
+#RES1.plot(network.generators_t.p['offwind'][0:168], color='cyan', label='Offshore wind')
+RES1.plot(network.generators_t.p['solar'][0:168], color='orange', label='Solar')
+RES1.plot(network.generators_t.p['CHP'][0:168], color='red', label='CHP')
+# RES1.plot(network.generators_t.p['OCGT'][0:168], color='brown', label='Gas (OCGT)')
+RES1.plot(network.generators_t.p['nuc'][0:168], color='green', label='Nuclear')
+RES1.legend(fancybox=True, shadow=True, loc='best',prop={'size': 7})
+fig1.autofmt_xdate()
+RES1.set_title('Dispatch time series for the first week of January, 2019')
+RES1.set_xlabel('Date')
+RES1.set_ylabel('Demand and generation [MW]')
+
+# Summer plot
+fig2, RES2 = plt.subplots()
+RES2.plot(network.loads_t.p['load'][4345:4513], color='black', label='Demand')
+RES2.plot(network.generators_t.p['onwind'][4345:4513], color='blue', label='Onshore wind')
+#RES2.plot(network.generators_t.p['offwind'][4345:4513], color='cyan', label='Offshore wind')
+RES2.plot(network.generators_t.p['solar'][4345:4513], color='orange', label='Solar')
+RES2.plot(network.generators_t.p['CHP'][4345:4513], color='red', label='CHP')
+# RES2.plot(network.generators_t.p['OCGT'][4345:4513], color='brown', label='Gas (OCGT)')
+RES2.plot(network.generators_t.p['nuc'][4345:4513], color='green', label='Nuclear')
+RES2.legend(fancybox=True, shadow=True, loc='best',prop={'size': 7})
+fig2.autofmt_xdate()
+RES2.set_title('Dispatch time series for the first week of July, 2019')
+RES2.set_xlabel('Date')
+RES2.set_ylabel('Demand and generation [MW]')
+
+
+# Combined plot
+fig1, RES1 = plt.subplots(1,2)
+RES1[0].plot(network.loads_t.p['load'][0:168], color='black', label='Demand')
+RES1[0].plot(network.generators_t.p['onwind'][0:168], color='blue', label='Onshore wind')
+#RES1.plot(network.generators_t.p['offwind'][0:168], color='cyan', label='Offshore wind')
+RES1[0].plot(network.generators_t.p['solar'][0:168], color='orange', label='Solar')
+RES1[0].plot(network.generators_t.p['CHP'][0:168], color='red', label='CHP')
+# RES1.plot(network.generators_t.p['OCGT'][0:168], color='brown', label='Gas (OCGT)')
+RES1[0].plot(network.generators_t.p['nuc'][0:168], color='green', label='Nuclear')
+RES1[0].legend(fancybox=True, shadow=True, loc='best',prop={'size': 8})
+fig1.autofmt_xdate()
+RES1[0].set_title('First week of January, 2019')
+RES1[0].set_xlabel('Date')
+RES1[0].set_ylabel('Demand and generation [MW]')
+RES1[1].plot(network.loads_t.p['load'][4345:4513], color='black', label='Demand')
+RES1[1].plot(network.generators_t.p['onwind'][4345:4513], color='blue', label='Onshore wind')
+#RES2.plot(network.generators_t.p['offwind'][4345:4513], color='cyan', label='Offshore wind')
+RES1[1].plot(network.generators_t.p['solar'][4345:4513], color='orange', label='Solar')
+RES1[1].plot(network.generators_t.p['CHP'][4345:4513], color='red', label='CHP')
+# RES2.plot(network.generators_t.p['OCGT'][4345:4513], color='brown', label='Gas (OCGT)')
+RES1[1].plot(network.generators_t.p['nuc'][4345:4513], color='green', label='Nuclear')
+RES1[1].legend(fancybox=True, shadow=True, loc='best',prop={'size': 8})
+# fig1[1].autofmt_xdate()
+RES1[1].set_title('First week of July, 2019')
+RES1[1].set_xlabel('Date')
+RES1[1].set_ylabel('Demand and generation [MW]')
+fig1.set_figwidth(12)
+fig1.set_figheight(4)
+fig1.suptitle("Dispatch time series")
+
+# Pie chart
+labels = ['Onshore wind',
+          'Solar',
+          'CHP']
+sizes = [network.generators_t.p['onwind'].sum(),
+         network.generators_t.p['solar'].sum(),
+         network.generators_t.p['CHP'].sum(),]
+         # network.generators_t.p['nuc'].sum()]
+colors = ['blue','orange','red']
+fig3, RES3 = plt.subplots()
+RES3.pie(sizes, 
+        colors=colors, 
+        labels=labels, 
+        wedgeprops={'linewidth':0},autopct='%1.1f%%')
+RES3.axis('equal')
+RES3.set_title('Electricity mix', y=1.07)
+
+
+
+# Duration curves
+Dur_onwind = network.generators_t.p['onwind']/network.generators.p_nom_opt['onwind']
+#Dur_offwind = network.generators_t.p['offwind']/network.generators.p_nom_opt['offwind']
+Dur_solar = network.generators_t.p['solar']/network.generators.p_nom_opt['solar']
+Dur_CHP = network.generators_t.p['CHP']/network.generators.p_nom_opt['CHP']
+# Dur_OCGT = network.generators_t.p['OCGT']/network.generators.p_nom_opt['OCGT']
+Dur_nuc = network.generators_t.p['nuc']/network.generators.p_nom_opt['nuc']
+
+Dur_onwind = Dur_onwind.sort_values(ascending=False).reset_index(drop=True)
+#Dur_offwind = Dur_offwind.sort_values(ascending=False).reset_index(drop=True)
+Dur_solar = Dur_solar.sort_values(ascending=False).reset_index(drop=True)
+Dur_CHP = Dur_CHP.sort_values(ascending=False).reset_index(drop=True)
+# Dur_OCGT = Dur_OCGT.sort_values(ascending=False).reset_index(drop=True)
+Dur_nuc = Dur_nuc.sort_values(ascending=False).reset_index(drop=True)
+
+
+fig5, RES5 = plt.subplots()
+RES5.plot(Dur_onwind, color = 'blue',label = 'Onshore wind')
+#RES5.plot(Dur_offwind, color='cyan', label='Offshore wind')
+RES5.plot(Dur_solar, color='orange', label='Solar')
+RES5.plot(Dur_CHP, color='red', label='CHP')
+# RES5.plot(Dur_OCGT, color='brown', label='Gas (OCGT)')
+RES5.plot(Dur_nuc, color='green', label='Nuclear')
+RES5.legend(fancybox=True,shadow=True,loc='best')
+RES5.set_title('Duration curves for 2019')
+RES5.set_xlabel('[Hours]')
+RES5.set_ylabel('Normalised generation')
+
+# Combined
+fig3, RES3 = plt.subplots(1,2)
+RES3[0].pie(sizes, 
+        colors=colors, 
+        labels=labels, 
+        wedgeprops={'linewidth':0},autopct='%1.1f%%')
+RES3[0].axis('equal')
+RES3[0].set_title('Electricity mix', y=1.07)
+RES3[1].plot(Dur_onwind, color = 'blue',label = 'Onshore wind')
+#RES5.plot(Dur_offwind, color='cyan', label='Offshore wind')
+RES3[1].plot(Dur_solar, color='orange', label='Solar')
+RES3[1].plot(Dur_CHP, color='red', label='CHP')
+# RES5.plot(Dur_OCGT, color='brown', label='Gas (OCGT)')
+RES3[1].plot(Dur_nuc, color='green', label='Nuclear')
+RES3[1].legend(fancybox=True,shadow=True,loc='best')
+RES3[1].set_title('Duration curves for 2019',y=1.07)
+RES3[1].set_xlabel('[Hours]')
+RES3[1].set_ylabel('Normalised generation')
+fig3.set_figwidth(9)
+fig3.set_figheight(4)
+
+# %% Links
+print("\nelectricity prices:\n","Electricity:",
+      network.objective/network.loads_t.p["load"].sum(),"\n[€/MWh]")
+
+
+# Print optimal capacity for every generator
+print("\nOptimal capacity for every generator:\n",
+      network.generators.p_nom_opt,"\n[MW]")
+
+# Print optimal capacity for link
+print("\nOptimal capacity for the links:\n",
+      network.links.p_nom_opt,"\n[MW]")
